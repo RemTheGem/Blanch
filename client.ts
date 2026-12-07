@@ -1,21 +1,41 @@
+import { promises } from "node:dns";
 import { generateKeyPair, exportPublicKey, deriveSharedKey, encryptMessage, decryptMessage, encryptBytes, decryptBytes, computeFingerprint, type EncryptedPayload } from "./crypto.js";
 import { toDataURL } from "qrcode";
+import { share } from "node:stream/iter";
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024 * 4;
 // size of each chunk
 const CHUNK_SIZE = 1024 * 1024;
 
+// Types for File System Access API. only for chromium browsers
+interface FileSystemWritableFileStreamLike {
+  write(data: Uint8Array | Blob | string): Promise<void>;
+  close(): Promise<void>;
+}
+interface FileSystemFileHandleLike {
+  createWritable(): Promise<FileSystemWritableFileStreamLike>;
+}
+
+declare global {
+  interface Window {
+    showSaveFilePicker?(options?: {suggestedName?: string }): Promise<FileSystemFileHandleLike>;
+  }
+}
+
+
+
 // metadata for sent and received files
 interface FileMeta {
   name: string;
   type: string;
+  size: number
 }
 
 
 // details for sent files
 interface OutgoingTransfer {
   transferId: string;
-  bytes: ArrayBuffer;
+  file: File;
   nextSeq: number;
   totalChunks: number;
   fileName: string;
@@ -27,9 +47,11 @@ interface OutgoingTransfer {
 interface IncomingTransfer {
   transferId: string;
   meta: FileMeta;
-  chunks: Uint8Array[];
   totalChunks: number;
   receiveCount: number;
+  writable: FileSystemWritableFileStreamLike | null;
+  pendingChunk: {seq: number; bytes: Uint8Array} | null;
+  fallbackChunks: Uint8Array[] | null;
 }
 
 let outgoingTransfer: OutgoingTransfer | null = null;
@@ -205,19 +227,12 @@ fileInput.addEventListener("change", async () =>{
     return;
   }
 
-  // make sure the file is below the size limit
-  if(file.size > MAX_FILE_BYTES){
-    addMessage("System", "File too large")
-    return;
-  }
-
   // turn the data into raw bytes, calculate how many chunks it is
   // and give it a unique id
-  const rawBytes = await file.arrayBuffer();
-  const totalChunks = Math.max(1, Math.ceil(rawBytes.byteLength / CHUNK_SIZE));
+  const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
   const transferId = crypto.randomUUID();
 
-  outgoingTransfer = {transferId, bytes: rawBytes, nextSeq: 0, totalChunks, fileName: file.name, fileType: file.type};
+  outgoingTransfer = {transferId, file, nextSeq: 0, totalChunks, fileName: file.name, fileType: file.type};
 
   const metaEnc = await encryptMessage (sharedKey, JSON.stringify({name: file.name, type: file.type} as FileMeta));
 
@@ -226,6 +241,7 @@ fileInput.addEventListener("change", async () =>{
     code: thisRoom, transferId, metaCiphertext: metaEnc.ciphertext, metaIv: metaEnc.iv, totalChunks,
   });
   showProgress("out", file.name, 0, totalChunks);
+  renderFile("You", file.name, file.type, file);
   await trySendNextChunk();
 });
 
@@ -234,17 +250,16 @@ async function trySendNextChunk(): Promise<void> {
   if(!outgoingTransfer || !sharedKey || !thisRoom) return;
   if(incomingTransfer && !sawIncomingChunkSinceLastSend) return;
 
-  const {transferId, bytes, nextSeq, totalChunks, fileName, fileType} = outgoingTransfer;
+  const {transferId, file, nextSeq, totalChunks, fileName, fileType} = outgoingTransfer;
   if(nextSeq >= totalChunks){
     socket.emit("file-end", {code: thisRoom, transferId});
-    renderFile("You", fileName, fileType, bytes);
     hideProgress("out");
     outgoingTransfer = null;
     return;
   }
   const start = nextSeq * CHUNK_SIZE;
-  const slice = bytes.slice(start, start + CHUNK_SIZE);
-  const enc = await encryptBytes(sharedKey, slice);
+  const rawChunk = await file.slice(start, start + CHUNK_SIZE).arrayBuffer();
+  const enc = await encryptBytes(sharedKey, rawChunk);
   socket.emit("file-chunk", {code: thisRoom, transferId, seq: nextSeq, ciphertext: enc.ciphertext, iv: enc.iv});
   sawIncomingChunkSinceLastSend = false;
 }
@@ -265,8 +280,37 @@ socket.on("file-start", async ({ transferId, metaCiphertext, metaIv, totalChunks
   try {
     const metaJson = await decryptMessage(sharedKey, { ciphertext: metaCiphertext, iv: metaIv });
     const meta: FileMeta = JSON.parse(metaJson);
-    incomingTransfer = { transferId, meta, chunks: [], totalChunks, receiveCount: 0 };
-    showProgress("in", meta.name, 0, totalChunks);
+    const canStream = typeof window.showSaveFilePicker === "function";
+    incomingTransfer = { transferId, meta, totalChunks, receiveCount: 0, writable: null, pendingChunk: null, fallbackChunks: canStream ? null : []};
+    if(canStream){
+      // Needs a user to click save
+      showSavePrompt(meta.name, async() => {
+        if(!window.showSaveFilePicker || !incomingTransfer) return;
+        try{
+          const handle = await window.showSaveFilePicker({suggestedName: meta.name});
+          const writable = await handle.createWritable();
+          incomingTransfer.writable = writable;
+
+          if(incomingTransfer.pendingChunk){
+            const {seq, bytes} = incomingTransfer.pendingChunk;
+            await writable.write(bytes);
+            incomingTransfer.receiveCount++;
+            incomingTransfer.pendingChunk = null;
+            socket.emit("file-chunk-ack", {code: thisRoom, transferId, seq});
+          }
+          showProgress("in", meta.name, incomingTransfer.receiveCount, totalChunks);
+        } catch(err){
+          addMessage("System", "Save Cancelled. file transfer abandoned.");
+          incomingTransfer = null;
+        }
+      });
+    }
+    else{
+      if(meta.size > MAX_FILE_BYTES){
+        addMessage("System", "File very large. might be a little slow")
+      }
+      showProgress("in", meta.name, 0, totalChunks);
+    }
   } catch (err) {
     console.log("failed to read incoming file metadata");
   }
@@ -276,12 +320,22 @@ socket.on("file-start", async ({ transferId, metaCiphertext, metaIv, totalChunks
 socket.on("file-chunk", async ({transferId, seq, ciphertext, iv}: {transferId: string; seq: number; ciphertext: ArrayBuffer; iv: Uint8Array})=>{
   if(!sharedKey || !thisRoom || incomingTransfer?.transferId !== transferId) return;
   try{
-    const bytes = await decryptBytes(sharedKey, {ciphertext, iv});
-    incomingTransfer.chunks[seq] = new Uint8Array(bytes);
-    incomingTransfer.receiveCount++;
-    showProgress("in", incomingTransfer.meta.name, incomingTransfer.receiveCount, incomingTransfer.totalChunks);
-
-    socket.emit("file-chunk-ack", {code: thisRoom, transferId, seq});
+    const bytes = new Uint8Array(await decryptBytes(sharedKey, {ciphertext, iv}));
+    if(incomingTransfer.writable){
+      await incomingTransfer.writable.write(bytes);
+      incomingTransfer.receiveCount++;
+      showProgress("in", incomingTransfer.meta.name, incomingTransfer.receiveCount, incomingTransfer.totalChunks);
+      socket.emit("file-chunk-ack", {code: thisRoom, transferId, seq});
+    }
+    else if(incomingTransfer.fallbackChunks){
+      incomingTransfer.fallbackChunks[seq] = bytes;
+      incomingTransfer.receiveCount++;
+      showProgress("in", incomingTransfer.meta.name, incomingTransfer.receiveCount, incomingTransfer.totalChunks);
+      socket.emit("file-chunk-ack", {code: thisRoom, transferId, seq});
+    }
+    else{
+      incomingTransfer.pendingChunk = {seq, bytes};
+    }
     sawIncomingChunkSinceLastSend =  true;
     trySendNextChunk();
   }
@@ -291,16 +345,23 @@ socket.on("file-chunk", async ({transferId, seq, ciphertext, iv}: {transferId: s
 });
 
 // combine file chunks when they finish
-socket.on("file-end", ({transferId}: {transferId: string})=>{
+socket.on("file-end", async ({transferId}: {transferId: string})=>{
   if(incomingTransfer?.transferId !== transferId) return;
-  const totalBytes = incomingTransfer.chunks.reduce((sum, c) => sum + c.byteLength, 0);
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for(const chunk of incomingTransfer.chunks){
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
+  if(incomingTransfer.writable){
+    await incomingTransfer.writable.close();
+    addMessage("Other", `${incomingTransfer.meta.name} (saved to disk)`);
   }
-  renderFile("Other", incomingTransfer.meta.name, incomingTransfer.meta.type, combined.buffer);
+  else if(incomingTransfer.fallbackChunks){
+    const totalBytes = incomingTransfer.fallbackChunks.reduce((sum, c) => sum + c.byteLength, 0);
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for(const chunk of incomingTransfer.fallbackChunks){
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    renderFile("Other", incomingTransfer.meta.name, incomingTransfer.meta.type, combined.buffer);
+  }
+
   hideProgress("in");
   incomingTransfer = null;
 })
@@ -322,6 +383,23 @@ function hideProgress(direction: "in" | "out"): void {
   container.innerHTML = "";
 }
 
+
+// shown instead of progress bar until user picks save position
+
+function showSavePrompt(fileName: string, onClick: () => void): void {
+  const container = document.getElementById("progressIn");
+  if(!container)return;
+  container.hidden = false;
+  container.innerHTML = "";
+  const label = document.createElement("span");
+  label.textContent = `Incoming file: ${fileName} `;
+  const button = document.createElement("button");
+  button.textContent = "Save";
+  button.addEventListener("click", onClick);
+  container.appendChild(label);
+  container.appendChild(button);
+}
+
 // helper for scroll
 
 function scrollToBottom(): void {
@@ -333,7 +411,7 @@ function scrollToBottom(): void {
 
 // render file (previews)
 
-function renderFile(sender: string, name: string, type: string, data: ArrayBuffer): void{
+function renderFile(sender: string, name: string, type: string, data: ArrayBuffer | Blob): void{
   const blob = new Blob([data], {type});
   const url = URL.createObjectURL(blob);
   const wrapper = document.createElement('p');
